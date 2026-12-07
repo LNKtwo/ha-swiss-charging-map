@@ -148,5 +148,9 @@ def annotate_prices(cache: PriceCache, stations: dict[str, dict]) -> None:
     """Attach `price` (text) and `price_kwh` (CHF/kWh) to every station dict,
     both None when unknown."""
     for station in stations.values():
-        station["price"] = cache.lookup(station.get("evse_id"), station.get("charging_station_id"))
-        station["price_kwh"] = parse_kwh_price(station["price"])
+        # v1.1.1: stations can already carry a structured OCPI tariff price
+        # (the successor source of the retired ad-hoc atlas prices). The
+        # GeoJSON fallback only fills what is still missing.
+        if station.get("price") is None and station.get("price_kwh") is None:
+            station["price"] = cache.lookup(station.get("evse_id"), station.get("charging_station_id"))
+            station["price_kwh"] = parse_kwh_price(station["price"])

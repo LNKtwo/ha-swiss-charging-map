@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.1 (2026-12-07)
+
+- **Fix:** the "cheapest price" sensor stayed unknown after the 1.1.0
+  migration — the ad-hoc price fallback read prices from the federal
+  GeoJSON popups, and the migrated popups no longer contain price values
+  (0 of 9236 sites). Prices now come from the OCPI Tariffs API of the
+  same platform (3200+ structured tariffs): the cheapest ENERGY component
+  of a charge point's tariffs becomes price_kwh (CHF/kWh incl. VAT), the
+  full published text (incl. time fees and restriction windows) stays in
+  price. The legacy GeoJSON fallback remains as last resort and no longer
+  overwrites structured prices.
 ## 1.1.0 (2026-12-07)
 
 - **Fix:** ich-tanke-strom.ch retired its WFS/GeoServer when the platform

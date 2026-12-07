@@ -162,6 +162,7 @@ PLUG_TYPE_SHORT_LABELS = {
 API_BASE_URL = "https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi"
 LOCATIONS_API_URL = API_BASE_URL + "/locations"
 STATUS_API_URL = API_BASE_URL + "/status"
+TARIFFS_API_URL = API_BASE_URL + "/tariffs"
 PAGE_LIMIT = 1000          # Locations API page size (API max: 1000)
 STATUS_PAGE_LIMIT = 5000   # EVSE Status API page size (API max: 5000)
 STATUS_OVERLAP_SECONDS = 120

@@ -50,6 +50,7 @@ from .const import (
     LOCATIONS_OVERLAP_HOURS,
     LOCATIONS_RESYNC_HOURS,
     MIN_STORE_REFRESH_SECONDS,
+    TARIFFS_API_URL,
     STATUS_AVAILABLE,
     STATUS_OCCUPIED,
     UPDATE_INTERVAL_MINUTES,
@@ -64,12 +65,14 @@ from .const import (
 )
 from .ocpi import (
     fetch_all_locations,
+    fetch_all_tariffs,
     fetch_single_location,
     fetch_status_since,
     haversine_km,
     location_key,
     parse_location,
     status_delta_window,
+    tariff_key,
     utc_now,
 )
 from .prices import annotate_prices, get_price_cache
@@ -107,10 +110,12 @@ class OcpiStore:
         self.hass = hass
         self.locations: dict[tuple[str, str, str], dict] = {}
         self.stations: dict[str, dict] = {}
+        self.tariffs: dict[tuple[str, str, str], dict] = {}
         self._lock = asyncio.Lock()
         self._last_refresh: datetime | None = None
         self._status_at: datetime | None = None
         self._delta_at: datetime | None = None
+        self._tariffs_at: datetime | None = None
 
     def get_station(self, evse_id: str) -> dict | None:
         return self.stations.get(evse_id)
@@ -147,11 +152,17 @@ class OcpiStore:
             self._last_refresh = now
 
     async def _full_sync(self, session, now: datetime) -> None:
+        tariffs = await fetch_all_tariffs(session)
+        self.tariffs = {tariff_key(t): t for t in tariffs if isinstance(t, dict)}
+        self._tariffs_at = now
         locations = await fetch_all_locations(session)
         self._apply_locations(locations, reset=True)
         self._status_at = now
         self._delta_at = now
-        _LOGGER.info("OCPI full sync complete: %s locations, %s charge points", len(self.locations), len(self.stations))
+        _LOGGER.info(
+            "OCPI full sync complete: %s locations, %s charge points, %s tariffs",
+            len(self.locations), len(self.stations), len(self.tariffs),
+        )
 
     async def _delta_sync(self, session, now: datetime) -> None:
         since = status_delta_window(self._status_at)
@@ -186,6 +197,12 @@ class OcpiStore:
             self._delta_at = now
             if unknown_seen:
                 _LOGGER.debug("Status delta referenced unknown locations — locations delta applied")
+        if self._tariffs_at is None or now - self._tariffs_at >= timedelta(hours=LOCATIONS_RESYNC_HOURS):
+            tariffs = await fetch_all_tariffs(session)
+            self.tariffs = {tariff_key(t): t for t in tariffs if isinstance(t, dict)}
+            self._tariffs_at = now
+            self._apply_locations(list(self.locations.values()), reset=False)
+            _LOGGER.debug("Tariff refresh applied to %s locations", len(self.locations))
 
     def _apply_locations(self, locations: list, reset: bool) -> None:
         if reset:
@@ -198,7 +215,7 @@ class OcpiStore:
             if not key[2]:
                 continue
             self.locations[key] = loc
-            for st in parse_location(loc):
+            for st in parse_location(loc, tariffs=self.tariffs):
                 existing = self.stations.get(st["evse_id"])
                 if existing is not None and _keeps_existing(existing, st):
                     continue
