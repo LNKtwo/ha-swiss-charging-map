@@ -30,7 +30,12 @@ import asyncio
 import math
 from datetime import datetime, timedelta, timezone
 
+import gzip
+import json
+import re
+
 from .const import (
+    FEDERAL_GEOJSON_URL,
     LOCATIONS_API_URL,
     PAGE_LIMIT,
     STATUS_API_URL,
@@ -45,6 +50,98 @@ OCPI_WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturd
 
 _REQUEST_CONCURRENCY = 4
 _MAX_STATUS_PAGES = 12
+
+
+_FEDERAL_TABLE_RE = re.compile(r'<table class="evse-overview (status-[a-z]+)">.*?<td>(.*?)</td>', re.S)
+_FEDERAL_TAG_RE = re.compile(r"<[^>]+>")
+_FEDERAL_KW_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*kW", re.I)
+_FEDERAL_STATION_IDS_RE = re.compile(r'stationids=([^"&]+)')
+_FEDERAL_STATUS_CLASS_MAP = {
+    "status-available": "Available",
+    "status-occupied": "Occupied",
+    "status-outofservice": "OutOfService",
+    "status-unavailable": "Unknown",
+    "status-unknown": "Unknown",
+}
+
+
+def _plug_label_from_popup(text: str | None) -> str | None:
+    """German popup connector text ('Steckdose Typ 2', 'CCS', 'CHAdeMO')
+    -> the established plug labels."""
+    raw = (text or "").strip()
+    t = raw.lower()
+    if not t:
+        return None
+    if "ccs" in t:
+        return "CCS Combo 2 Plug (Cable Attached)"
+    if "chademo" in t:
+        return "CHAdeMO"
+    if "tesla" in t:
+        return "Tesla Connector"
+    if ("typ 2" in t or "type 2" in t) and ("steckdose" in t or "outlet" in t or "socket" in t):
+        return "Type 2 Outlet"
+    if "typ 2" in t or "type 2" in t:
+        return "Type 2 Connector (Cable Attached)"
+    if "typ 1" in t or "type 1" in t:
+        return "Type 1 Connector (Cable Attached)"
+    if "typ j" in t or "type j" in t or "t13" in t:
+        return "Type J Swiss Standard"
+    return raw[:40] or None
+
+
+def _kw_from_popup(text: str | None) -> float:
+    match = _FEDERAL_KW_RE.search(text or "")
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1).replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def parse_federal_feature(feature: dict) -> dict | None:
+    """One federal GeoJSON feature -> a site with connector summary parsed
+    from the popup HTML (status per table class, plug label + kW per cell).
+    The popups carry no operator/name/address — such sites are anonymous
+    supplements to the OCPI dataset."""
+    props = feature.get("properties") or {}
+    geometry = feature.get("geometry") or {}
+    coords = geometry.get("coordinates") or [None, None]
+    description = props.get("description") or ""
+    evse_ids = _FEDERAL_STATION_IDS_RE.findall(description)
+    location_id = props.get("location_id") or (evse_ids[0] if evse_ids else None)
+    if not location_id or not coords or len(coords) < 2 or coords[0] is None:
+        return None
+    connectors = []
+    for match in _FEDERAL_TABLE_RE.finditer(description):
+        status = _FEDERAL_STATUS_CLASS_MAP.get(match.group(1), "Unknown")
+        inner = _FEDERAL_TAG_RE.sub(" ", match.group(2))
+        inner = " ".join(inner.split())
+        plug = _plug_label_from_popup(_FEDERAL_KW_RE.sub("", inner))
+        connectors.append({"status": status, "plug": plug, "power_kw": _kw_from_popup(inner)})
+    if not connectors:
+        return None
+    plugs = sorted({c["plug"] for c in connectors if c["plug"]})
+    power = max((c["power_kw"] for c in connectors), default=0.0)
+    status = STATUS_MAP.get(str(props.get("Availability") or "").upper())
+    if not status:
+        statuses = {c["status"] for c in connectors}
+        status = "Available" if "Available" in statuses else ("Occupied" if "Occupied" in statuses else "Unknown")
+    return {
+        "location_id": str(location_id),
+        "latitude": float(coords[0]),
+        "longitude": float(coords[1]),
+        "status": status,
+        "power_kw": power,
+        "plugs": plugs,
+        "connectors": connectors,
+        "evse_ids": evse_ids,
+    }
+
+
+def federal_evse_ids(feature: dict) -> list[str]:
+    props = feature.get("properties") or {}
+    return _FEDERAL_STATION_IDS_RE.findall(props.get("description") or "")
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -403,6 +500,18 @@ def tariff_key(tariff: dict) -> tuple[str, str, str]:
         (tariff.get("party_id") or "").upper(),
         str(tariff.get("id") or ""),
     )
+
+
+async def fetch_federal_geojson(session) -> dict:
+    """The federal per-site FeatureCollection (~820 KB gzipped, updated every
+    30-60 s). Plain GeoJSON — no OCPI wrapper. Decompressed manually when a
+    proxy strips the Content-Encoding header."""
+    async with session.get(FEDERAL_GEOJSON_URL, timeout=60) as resp:
+        resp.raise_for_status()
+        raw = await resp.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
 
 
 async def fetch_single_location(session, country_code: str, party_id: str, location_id: str) -> dict | None:

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.0 (2026-12-07)
+
+- **New:** federal per-site GeoJSON (data.geo.admin.ch, keyless) as a
+  supplementary site source. During the platform migration the OCPI
+  Locations API carries only a subset of the former coverage (3240
+  locations / 10 operators vs ~19 k charge points incl. Migrol and other
+  missing operators) — the federal feed still lists 9236 sites and
+  includes them. Federal-only sites appear on the map as anonymous
+  markers (status/plugs/power from the popup; no operator/address is
+  published there).
+- **Fix:** site favorites pinned before v1.1.1 (legacy WFS ids) resolve
+  again best-effort via the federal feed's EvseID index; single-station
+  favorites likewise fall back to it.
+- Note: operators absent from BOTH sources (e.g. mcharge/Coop) remain
+  missing until their feed migrates — that is a data gap on the platform
+  side, not in this integration.
+
 ## 1.1.2 (2026-12-07)
 
 - **Fix:** the EVSE Status delta call failed with 400 Bad Request — the

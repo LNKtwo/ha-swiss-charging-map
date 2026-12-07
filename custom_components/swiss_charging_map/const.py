@@ -163,6 +163,13 @@ API_BASE_URL = "https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi"
 LOCATIONS_API_URL = API_BASE_URL + "/locations"
 STATUS_API_URL = API_BASE_URL + "/status"
 TARIFFS_API_URL = API_BASE_URL + "/tariffs"
+# Federal per-site GeoJSON — richer than the OCPI Locations API during the
+# platform migration (9236 sites vs 3240; carries operators the API does not
+# list yet, e.g. Migrol). Keyless, updated every 30-60 s.
+FEDERAL_GEOJSON_URL = (
+    "https://data.geo.admin.ch/ch.bfe.ladestellen-elektromobilitaet/data/"
+    "ch.bfe.ladestellen-elektromobilitaet_de.json"
+)
 PAGE_LIMIT = 1000          # Locations API page size (API max: 1000)
 STATUS_PAGE_LIMIT = 5000   # EVSE Status API page size (API max: 5000)
 STATUS_OVERLAP_SECONDS = 120
