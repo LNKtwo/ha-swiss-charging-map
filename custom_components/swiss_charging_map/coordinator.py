@@ -66,10 +66,13 @@ from .const import (
 from .ocpi import (
     fetch_all_locations,
     fetch_all_tariffs,
+    fetch_federal_geojson,
     fetch_single_location,
     fetch_status_since,
+    federal_evse_ids,
     haversine_km,
     location_key,
+    parse_federal_feature,
     parse_location,
     status_delta_window,
     tariff_key,
@@ -111,6 +114,11 @@ class OcpiStore:
         self.locations: dict[tuple[str, str, str], dict] = {}
         self.stations: dict[str, dict] = {}
         self.tariffs: dict[tuple[str, str, str], dict] = {}
+        # Federal per-site supplement (operators the OCPI API does not list
+        # yet during the platform migration) — best-effort, never fatal.
+        self.federal_features: list = []
+        self.federal_features_by_lid: dict[str, dict] = {}
+        self.federal_by_evse: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._last_refresh: datetime | None = None
         self._status_at: datetime | None = None
@@ -118,7 +126,44 @@ class OcpiStore:
         self._tariffs_at: datetime | None = None
 
     def get_station(self, evse_id: str) -> dict | None:
-        return self.stations.get(evse_id)
+        station = self.stations.get(evse_id)
+        if station is not None:
+            return dict(station)
+        # Federal supplement fallback (favorite pins from the migration era)
+        lid = self.federal_by_evse.get(evse_id)
+        feature = self.federal_features_by_lid.get(lid) if lid else None
+        if not feature:
+            return None
+        site = parse_federal_feature(feature)
+        if site is None:
+            return None
+        plugs = site["plugs"]
+        return {
+            "id": evse_id,
+            "evse_id": evse_id,
+            "charging_station_id": lid,
+            "latitude": site["latitude"],
+            "longitude": site["longitude"],
+            "distance_km": None,
+            "status": site["status"],
+            "power_kw": site["power_kw"],
+            "plugs": plugs,
+            "operator": None,
+            "station_name": None,
+            "street": None,
+            "city": None,
+            "postal_code": None,
+            "last_update": None,
+            "open_24h": None,
+            "opening_times": [],
+            "payment_options": [],
+            "renewable_energy": None,
+            "accessibility": [],
+            "price": None,
+            "price_kwh": None,
+            "price_currency": None,
+            "price_provider": None,
+        }
 
     def stations_in_radius(self, lat: float, lon: float, radius_km: float) -> dict[str, dict]:
         out: dict[str, dict] = {}
@@ -132,6 +177,49 @@ class OcpiStore:
             s = dict(st)
             s["distance_km"] = round(distance, 2)
             out[s["id"]] = s
+        # Federal-only sites: operators the OCPI API does not list yet.
+        # Skipped when the OCPI dataset already covers the site (any of its
+        # EvseIDs present) so nothing appears twice.
+        for feature in self.federal_features:
+            coords = (feature.get("geometry") or {}).get("coordinates") or [None, None]
+            flon, flat = coords[0], coords[1]
+            if flon is None or flat is None:
+                continue
+            distance = haversine_km(lat, lon, flat, flon)
+            if distance > radius_km:
+                continue
+            if any(eid in self.stations for eid in federal_evse_ids(feature)):
+                continue
+            site = parse_federal_feature(feature)
+            if site is None:
+                continue
+            sid = "federal:" + site["location_id"]
+            out[sid] = {
+                "id": sid,
+                "evse_id": sid,
+                "charging_station_id": sid,
+                "latitude": site["latitude"],
+                "longitude": site["longitude"],
+                "distance_km": round(distance, 2),
+                "status": site["status"],
+                "power_kw": site["power_kw"],
+                "plugs": site["plugs"],
+                "operator": None,
+                "station_name": None,
+                "street": None,
+                "city": None,
+                "postal_code": None,
+                "last_update": None,
+                "open_24h": None,
+                "opening_times": [],
+                "payment_options": [],
+                "renewable_energy": None,
+                "accessibility": [],
+                "price": None,
+                "price_kwh": None,
+                "price_currency": None,
+                "price_provider": None,
+            }
         return out
 
     async def async_refresh(self) -> None:
@@ -149,7 +237,29 @@ class OcpiStore:
                 # keep the previous anchor on failure so the next retry
                 # re-covers the gap (overlap eats into it either way)
                 raise
+            await self._async_refresh_federal(session)
             self._last_refresh = now
+
+    async def _async_refresh_federal(self, session) -> None:
+        """Refresh the federal per-site GeoJSON supplement (best-effort: a
+        failure here must never break the OCPI refresh)."""
+        try:
+            collection = await fetch_federal_geojson(session)
+        except Exception:
+            _LOGGER.warning("Federal GeoJSON supplement failed — continuing without it", exc_info=True)
+            return
+        features = collection.get("features") or []
+        self.federal_features = features
+        self.federal_features_by_lid = {}
+        self.federal_by_evse = {}
+        for feature in features:
+            lid = str((feature.get("properties") or {}).get("location_id") or "")
+            if not lid:
+                continue
+            self.federal_features_by_lid[lid] = feature
+            for evse_id in federal_evse_ids(feature):
+                self.federal_by_evse.setdefault(evse_id, lid)
+        _LOGGER.debug("Federal supplement: %s sites", len(self.federal_features_by_lid))
 
     async def _full_sync(self, session, now: datetime) -> None:
         tariffs = await fetch_all_tariffs(session)
