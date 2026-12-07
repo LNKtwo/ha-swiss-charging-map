@@ -36,6 +36,7 @@ from .const import (
     STATUS_API_URL,
     STATUS_MAP,
     STATUS_PAGE_LIMIT,
+    TARIFFS_API_URL,
 )
 
 _LOGGER = __import__("logging").getLogger(__name__)
@@ -159,7 +160,60 @@ def opening_times_from_ocpi(loc: dict) -> list:
     return result
 
 
-def parse_location(loc: dict, lat: float | None = None, lon: float | None = None) -> list[dict]:
+def energy_price_kwh(tariff: dict) -> float | None:
+    """Cheapest ENERGY component of a tariff (CHF/kWh incl. VAT) — the
+    'starting at' figure the cheapest-price sensor is about."""
+    best = None
+    for element in tariff.get("elements") or []:
+        for pc in element.get("price_components") or []:
+            if pc.get("type") != "ENERGY" or pc.get("price") is None:
+                continue
+            try:
+                value = float(pc["price"])
+            except (TypeError, ValueError):
+                continue
+            best = value if best is None else min(best, value)
+    return best
+
+
+def price_text_for_tariff(tariff: dict, kwh: float) -> str:
+    """Human price text in the legacy ad-hoc style, e.g.
+    '0.50 CHF/kWh + 4.44 CHF/h (08:00-20:00)'. OCPI TIME step_size is
+    minutes (observed live: 4.44 CHF, step_size 60, restricted 08:00-20:00)."""
+    currency = tariff.get("currency") or "CHF"
+    text = f"{kwh:.2f} {currency}/kWh"
+    extras: list[str] = []
+    for element in tariff.get("elements") or []:
+        time_comp = next(
+            (pc for pc in element.get("price_components") or [] if pc.get("type") == "TIME"),
+            None,
+        )
+        if not time_comp or not time_comp.get("price"):
+            continue
+        step = time_comp.get("step_size") or 60
+        try:
+            step = int(step)
+        except (TypeError, ValueError):
+            step = 60
+        price = time_comp.get("price")
+        if step == 60:
+            unit = "h"
+        elif step == 1:
+            unit = "min"
+        else:
+            price = round(float(price) / step * 60, 2)
+            unit = "h"
+        restrictions = element.get("restrictions") or {}
+        window = ""
+        if restrictions.get("start_time") and restrictions.get("end_time"):
+            window = f" ({restrictions['start_time']}-{restrictions['end_time']})"
+        extras.append(f"+ {price} {currency}/{unit}{window}")
+    if extras:
+        text += " " + " ".join(extras[:2])
+    return text
+
+
+def parse_location(loc: dict, lat: float | None = None, lon: float | None = None, tariffs: dict | None = None) -> list[dict]:
     """One OCPI location -> one station dict per EVSE, matching the exact
     station contract the rest of the integration consumes (keys verified
     against _parse_station of the WFS era)."""
@@ -198,6 +252,16 @@ def parse_location(loc: dict, lat: float | None = None, lon: float | None = None
         evse_id = evse.get("evse_id") or evse.get("uid")
         if not evse_id:
             continue
+        best_kwh = None
+        best_tariff = None
+        tariff_ids = sorted({tid for c in connectors for tid in (c.get("tariff_ids") or [])})
+        for tid in tariff_ids:
+            tariff = (tariffs or {}).get((cc, party, tid))
+            if not tariff:
+                continue
+            kwh = energy_price_kwh(tariff)
+            if kwh is not None and (best_kwh is None or kwh < best_kwh):
+                best_kwh, best_tariff = kwh, tariff
         stations.append(
             {
                 "id": evse_id,
@@ -220,6 +284,10 @@ def parse_location(loc: dict, lat: float | None = None, lon: float | None = None
                 "payment_options": [],
                 "renewable_energy": None,
                 "accessibility": evse.get("capabilities") or [],
+                "price": price_text_for_tariff(best_tariff, best_kwh) if best_kwh is not None else None,
+                "price_kwh": round(best_kwh, 4) if best_kwh is not None else None,
+                "price_currency": (best_tariff.get("currency") if best_tariff else None) or "CHF",
+                "price_provider": "SFOE OCPI" if best_kwh is not None else None,
             }
         )
     return stations
@@ -294,6 +362,36 @@ async def fetch_status_since(session, date_from: datetime) -> list[dict]:
             break
         offset += len(data)
     return statuses
+
+
+async def fetch_all_tariffs(session) -> list[dict]:
+    """All tariffs, paged like locations (limited to 1000 per page)."""
+    data, headers = await _get_json(session, TARIFFS_API_URL, {"limit": PAGE_LIMIT})
+    tariffs: list = list(data or [])
+    try:
+        total = int(headers.get("x-total-count") or len(tariffs))
+    except ValueError:
+        total = len(tariffs)
+    if total <= len(tariffs):
+        return tariffs
+    offsets = range(len(tariffs), total, PAGE_LIMIT)
+    chunks = await asyncio.gather(
+        *(_get_json(session, TARIFFS_API_URL, {"offset": o, "limit": PAGE_LIMIT}) for o in offsets),
+        return_exceptions=True,
+    )
+    for chunk in chunks:
+        if isinstance(chunk, BaseException):
+            raise chunk
+        tariffs.extend(chunk[0] or [])
+    return tariffs
+
+
+def tariff_key(tariff: dict) -> tuple[str, str, str]:
+    return (
+        (tariff.get("country_code") or "").upper(),
+        (tariff.get("party_id") or "").upper(),
+        str(tariff.get("id") or ""),
+    )
 
 
 async def fetch_single_location(session, country_code: str, party_id: str, location_id: str) -> dict | None:
