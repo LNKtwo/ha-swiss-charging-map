@@ -1,16 +1,27 @@
-"""DataUpdateCoordinator for charging stations from ich-tanke-strom.ch (BFE/EnergieSchweiz).
+"""DataUpdateCoordinator for charging stations from the SFOE OCPI API
+(recharge-my-car.ch, formerly ich-tanke-strom.ch).
 
-Uses the official WFS/GeoServer REST API, no authentication required. Bbox
-query (rough server-side pre-filtering) plus exact Haversine distance
-filtering in code — a tested DWITHIN radius query did not return correctly
-filtered results on this server.
+The old Azure WFS/GeoServer was retired with the platform migration to
+recharge-my-car.ch (the main domain 301-redirects to the federal diemo map
+and the GeoServer host is gone). Since v1.1.0 this integration uses the
+official successor REST API:
+
+    https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi/
+
+Public, unauthenticated, documented at
+https://github.com/SFOE/ichtankestrom_Documentation. Fetch strategy:
+full sync on first refresh, small status deltas per poll, locations delta
+every few hours — all against one shared full-Switzerland store in
+hass.data (see OcpiStore).
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
@@ -30,15 +41,18 @@ from .const import (
     CONF_STATION_LOCATION_ID,
     CONF_STATUS,
     DEFAULT_MIN_POWER_KW,
+    STATUS_MAP,
     DOMAIN,
     FETCH_TIMEOUT_SECONDS,
     FILTER_ALL,
     KM_PER_DEGREE,
     KNOWN_PLUG_TYPES,
+    LOCATIONS_OVERLAP_HOURS,
+    LOCATIONS_RESYNC_HOURS,
+    MIN_STORE_REFRESH_SECONDS,
     STATUS_AVAILABLE,
     STATUS_OCCUPIED,
     UPDATE_INTERVAL_MINUTES,
-    WFS_URL,
 )
 from .chargeprice import get_chargeprice_cache
 from .const import (
@@ -48,18 +62,19 @@ from .const import (
     DEFAULT_CHARGEPRICE_CURRENCY,
     DEFAULT_PRICE_MATCH_RADIUS_M,
 )
+from .ocpi import (
+    fetch_all_locations,
+    fetch_single_location,
+    fetch_status_since,
+    haversine_km,
+    location_key,
+    parse_location,
+    status_delta_window,
+    utc_now,
+)
 from .prices import annotate_prices, get_price_cache
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _as_list(value) -> list:
@@ -78,224 +93,131 @@ def _keeps_existing(existing: dict | None, new: dict) -> bool:
     return existing["status"] != "Unknown" or new["status"] == "Unknown"
 
 
-def _parse_station(feature: dict, lat: float | None = None, lon: float | None = None) -> dict | None:
-    props = feature.get("properties", {})
-    geom = feature.get("geometry", {})
-    coords = geom.get("coordinates")
-    if not coords or len(coords) < 2:
-        return None
-    station_lon, station_lat = coords[0], coords[1]
+class OcpiStore:
+    """Shared full-Switzerland OCPI dataset, kept in hass.data[DOMAIN] so
+    the radius coordinator and all favorite coordinators consume one
+    synchronized copy instead of each refetching the country.
 
-    # The source serializes single-element complex fields inconsistently —
-    # a handful of stations return these as a bare dict instead of a list
-    # (observed live for ChargingStationNames, 2 of ~6,000 stations), which
-    # used to crash the whole radius refresh. Normalize everything.
-    facilities = [f for f in _as_list(props.get("ChargingFacilities")) if isinstance(f, dict)]
-    power_kw = max(((f.get("Power") or 0) for f in facilities), default=0)
+    Lifecycle: full Locations sync on first use (~3240 locations, ~9 MB
+    across 4 pages), then an EVSE-status delta per poll and a Locations
+    delta every few hours. Status deltas are anchored to the last poll
+    time with a small overlap so nothing falls between two polls."""
 
-    plugs = list(_as_list(props.get("Plugs")))
-    names = [n for n in _as_list(props.get("ChargingStationNames")) if isinstance(n, dict)]
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.locations: dict[tuple[str, str, str], dict] = {}
+        self.stations: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._last_refresh: datetime | None = None
+        self._status_at: datetime | None = None
+        self._delta_at: datetime | None = None
 
-    address = props.get("Address", {}) or {}
-    evse_id = props.get("EvseID")
-    station_id = feature.get("id") or evse_id
-    distance_km = (
-        round(haversine_km(lat, lon, station_lat, station_lon), 2) if lat is not None and lon is not None else None
-    )
+    def get_station(self, evse_id: str) -> dict | None:
+        return self.stations.get(evse_id)
 
-    return {
-        "id": station_id,
-        "evse_id": evse_id,
-        "charging_station_id": props.get("ChargingStationId"),
-        "latitude": station_lat,
-        "longitude": station_lon,
-        "distance_km": distance_km,
-        "status": props.get("EvseStatus") or "Unknown",
-        "power_kw": power_kw,
-        "plugs": plugs,
-        "operator": props.get("OperatorID"),
-        "station_name": names[0].get("value") if names else None,
-        "street": address.get("Street"),
-        "city": address.get("City"),
-        "postal_code": address.get("PostalCode"),
-        "last_update": props.get("lastUpdate"),
-        "open_24h": props.get("IsOpen24Hours"),
-        "opening_times": [o for o in _as_list(props.get("OpeningTimes")) if isinstance(o, dict)],
-        "payment_options": props.get("PaymentOptions") or [],
-        "renewable_energy": props.get("RenewableEnergy"),
-        "accessibility": props.get("Accessibility"),
-    }
-
-
-async def async_fetch_stations(hass: HomeAssistant, lat: float, lon: float, radius_km: float) -> dict[str, dict]:
-    session = async_get_clientsession(hass)
-
-    lat_delta = radius_km / KM_PER_DEGREE
-    lon_delta = radius_km / (KM_PER_DEGREE * max(0.1, math.cos(math.radians(lat))))
-    bbox = f"{lon - lon_delta},{lat - lat_delta},{lon + lon_delta},{lat + lat_delta}"
-
-    params = {
-        "service": "WFS",
-        "version": "1.0.0",
-        "request": "GetFeature",
-        "typeName": "ich-tanke-strom:evse",
-        "outputFormat": "application/json",
-        # Only the properties _parse_station actually reads — roughly halves
-        # response size and server time on large radii. Feature ids (used as
-        # stable entity unique_ids) are unaffected, verified against the
-        # unslimmed response.
-        "propertyName": (
-            "EvseID,ChargingStationId,EvseStatus,ChargingFacilities,Plugs,"
-            "Address,ChargingStationNames,OperatorID,lastUpdate,IsOpen24Hours,"
-            "OpeningTimes,PaymentOptions,RenewableEnergy,Accessibility,geometry"
-        ),
-        "cql_filter": f"bbox(geometry,{bbox})",
-    }
-    async with session.get(WFS_URL, params=params, timeout=FETCH_TIMEOUT_SECONDS) as resp:
-        resp.raise_for_status()
-        data = await resp.json(content_type=None)
-
-    stations: dict[str, dict] = {}
-    key_by_evse: dict[str, str] = {}
-    for feature in data.get("features", []):
-        try:
-            station = _parse_station(feature, lat, lon)
-        except Exception:  # noqa: BLE001 - one malformed feature must never kill the whole refresh
-            _LOGGER.debug("Skipping malformed station feature %s", feature.get("id"), exc_info=True)
-            continue
-        if station is None:
-            continue
-        if station["distance_km"] > radius_km:
-            continue
-        # Duplicates share the EvseID and often the feature id too.
-        evse_id = station.get("evse_id")
-        if evse_id in key_by_evse:
-            if _keeps_existing(stations[key_by_evse[evse_id]], station):
+    def stations_in_radius(self, lat: float, lon: float, radius_km: float) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for st in self.stations.values():
+            slat, slon = st.get("latitude"), st.get("longitude")
+            if slat is None or slon is None:
                 continue
-            del stations[key_by_evse[evse_id]]
-        stations[station["id"]] = station
-        if evse_id:
-            key_by_evse[evse_id] = station["id"]
-    return stations
+            distance = haversine_km(lat, lon, slat, slon)
+            if distance > radius_km:
+                continue
+            s = dict(st)
+            s["distance_km"] = round(distance, 2)
+            out[s["id"]] = s
+        return out
+
+    async def async_refresh(self) -> None:
+        async with self._lock:
+            now = utc_now()
+            if self._last_refresh and now - self._last_refresh < timedelta(seconds=MIN_STORE_REFRESH_SECONDS):
+                return
+            session = async_get_clientsession(self.hass)
+            try:
+                if not self.locations:
+                    await self._full_sync(session, now)
+                else:
+                    await self._delta_sync(session, now)
+            except Exception:
+                # keep the previous anchor on failure so the next retry
+                # re-covers the gap (overlap eats into it either way)
+                raise
+            self._last_refresh = now
+
+    async def _full_sync(self, session, now: datetime) -> None:
+        locations = await fetch_all_locations(session)
+        self._apply_locations(locations, reset=True)
+        self._status_at = now
+        self._delta_at = now
+        _LOGGER.info("OCPI full sync complete: %s locations, %s charge points", len(self.locations), len(self.stations))
+
+    async def _delta_sync(self, session, now: datetime) -> None:
+        since = status_delta_window(self._status_at)
+        records = await fetch_status_since(session, since)
+        unknown_seen = False
+        for rec in records or []:
+            key = (
+                (rec.get("country_code") or "").upper(),
+                (rec.get("party_id") or "").upper(),
+                str(rec.get("location_id") or ""),
+            )
+            loc = self.locations.get(key)
+            if loc is None:
+                unknown_seen = True
+                continue
+            for evse in loc.get("evses") or []:
+                if evse.get("uid") == rec.get("evse_uid") or evse.get("evse_id") == rec.get("evse_uid"):
+                    evse["status"] = rec.get("status")
+                    evse["last_updated"] = rec.get("last_updated")
+                    station = self.stations.get(evse.get("evse_id") or "")
+                    if station is not None:
+                        station["status"] = STATUS_MAP.get(str(rec.get("status") or "").upper(), "Unknown")
+                        station["last_update"] = rec.get("last_updated")
+        if self._status_at is not None:
+            self._status_at = max(self._status_at, now - timedelta(seconds=5))
+        if unknown_seen or now - self._delta_at >= timedelta(hours=LOCATIONS_RESYNC_HOURS):
+            anchor = self._delta_at or now
+            df = anchor - timedelta(hours=LOCATIONS_OVERLAP_HOURS)
+            changed = await fetch_locations_delta(session, df)
+            if changed:
+                self._apply_locations(changed, reset=False)
+            self._delta_at = now
+            if unknown_seen:
+                _LOGGER.debug("Status delta referenced unknown locations — locations delta applied")
+
+    def _apply_locations(self, locations: list, reset: bool) -> None:
+        if reset:
+            self.locations.clear()
+            self.stations.clear()
+        for loc in locations:
+            if not isinstance(loc, dict):
+                continue
+            key = location_key(loc)
+            if not key[2]:
+                continue
+            self.locations[key] = loc
+            for st in parse_location(loc):
+                existing = self.stations.get(st["evse_id"])
+                if existing is not None and _keeps_existing(existing, st):
+                    continue
+                self.stations[st["evse_id"]] = st
 
 
-async def async_fetch_station_by_id(hass: HomeAssistant, evse_id: str) -> dict | None:
-    """Fetch a single station's current data by its EvseID — the stable,
-    human/QR-code-facing identifier printed on the charger itself and shown
-    on ich-tanke-strom.ch, as opposed to the opaque WFS feature id used to
-    key the radius view's stations dict. Independent of any location/radius,
-    used both to validate a favorite during setup and to refresh it
-    afterwards. Returns None if no station matches."""
-    session = async_get_clientsession(hass)
-    escaped_id = evse_id.replace("'", "''")  # CQL string-literal escaping
-    params = {
-        "service": "WFS",
-        "version": "1.0.0",
-        "request": "GetFeature",
-        "typeName": "ich-tanke-strom:evse",
-        "outputFormat": "application/json",
-        "cql_filter": f"EvseID='{escaped_id}'",
-    }
-    async with session.get(WFS_URL, params=params, timeout=30) as resp:
-        resp.raise_for_status()
-        data = await resp.json(content_type=None)
-    best = None
-    for feature in data.get("features", []):
-        station = _parse_station(feature)
-        if station is not None and not _keeps_existing(best, station):
-            best = station
-    return best
+def _get_store(hass: HomeAssistant) -> OcpiStore:
+    bucket = hass.data.setdefault(DOMAIN, {})
+    store = bucket.get("ocpi_store")
+    if store is None:
+        store = OcpiStore(hass)
+        bucket["ocpi_store"] = store
+    return store
 
 
-async def async_fetch_stations_by_evse_ids(hass: HomeAssistant, evse_ids: list[str]) -> dict[str, dict]:
-    """Fetch specific connectors by their EvseIDs. Used to refresh a location
-    favorite whose group was formed via the address fallback in
-    group_by_location, where no single ChargingStationId covers the whole
-    site. Returns a dict keyed by evse_id, empty if none of them exist
-    anymore."""
-    session = async_get_clientsession(hass)
-    escaped = ",".join(f"'{e.replace(chr(39), chr(39) * 2)}'" for e in evse_ids)
-    params = {
-        "service": "WFS",
-        "version": "1.0.0",
-        "request": "GetFeature",
-        "typeName": "ich-tanke-strom:evse",
-        "outputFormat": "application/json",
-        "cql_filter": f"EvseID IN ({escaped})",
-    }
-    async with session.get(WFS_URL, params=params, timeout=30) as resp:
-        resp.raise_for_status()
-        data = await resp.json(content_type=None)
-    stations: dict[str, dict] = {}
-    for feature in data.get("features", []):
-        station = _parse_station(feature)
-        if station is None or not station.get("evse_id"):
-            continue
-        if _keeps_existing(stations.get(station["evse_id"]), station):
-            continue
-        stations[station["evse_id"]] = station
-    return stations
-
-
-async def async_fetch_station_location(hass: HomeAssistant, charging_station_id: str) -> dict[str, dict]:
-    """Fetch every charge point (EVSE) sharing the given ChargingStationId —
-    i.e. every connector at one physical site. Returns a dict keyed by
-    evse_id, empty if the location no longer has any connectors."""
-    session = async_get_clientsession(hass)
-    escaped_id = charging_station_id.replace("'", "''")  # CQL string-literal escaping
-    params = {
-        "service": "WFS",
-        "version": "1.0.0",
-        "request": "GetFeature",
-        "typeName": "ich-tanke-strom:evse",
-        "outputFormat": "application/json",
-        "cql_filter": f"ChargingStationId='{escaped_id}'",
-    }
-    async with session.get(WFS_URL, params=params, timeout=30) as resp:
-        resp.raise_for_status()
-        data = await resp.json(content_type=None)
-    stations: dict[str, dict] = {}
-    for feature in data.get("features", []):
-        station = _parse_station(feature)
-        if station is None or not station.get("evse_id"):
-            continue
-        if _keeps_existing(stations.get(station["evse_id"]), station):
-            continue
-        stations[station["evse_id"]] = station
-    return stations
-
-
-SITE_RESOLVE_RADIUS_KM = 0.3
-
-
-async def async_resolve_site(hass: HomeAssistant, station: dict) -> dict | None:
-    """Expand one resolved connector to its full physical site.
-
-    A direct EvseID or ChargingStationId lookup can under-count a site:
-    several operators give each pole (Migros: CH*MIG*P*1797 vs *1813) or even
-    each connector (aggregators, where ChargingStationId == EvseID) its own
-    id, so only the operator+address merge in group_by_location sees the
-    whole site. Fetch everything within a small radius around the connector's
-    coordinates, group it, and return the merged group containing the
-    connector — or None if it can't be resolved (caller falls back to the
-    ungrouped result).
-    """
-    lat, lon = station.get("latitude"), station.get("longitude")
-    evse_id = station.get("evse_id")
-    if lat is None or lon is None or not evse_id:
-        return None
-    nearby = await async_fetch_stations(hass, lat, lon, SITE_RESOLVE_RADIUS_KM)
-    for group in group_by_location(nearby).values():
-        if evse_id in group["connectors"]:
-            return group
-    return None
-
-
-def _address_key(street: str | None, postal_code: str | None, city: str | None) -> str | None:
-    parts = [(street or "").strip().lower(), (postal_code or "").strip().lower(), (city or "").strip().lower()]
-    if not any(parts):
-        return None
-    return "|".join(parts)
+def _legacy_or_store_station(hass: HomeAssistant, legacy_id: str) -> dict | None:
+    """Old WFS-era ChargingStationIds occasionally equal an EvseID
+    (aggregators echo their own id). Those still resolve via the store."""
+    return _get_store(hass).get_station(legacy_id)
 
 
 def group_by_location(stations: dict[str, dict]) -> dict[str, dict]:
@@ -321,9 +243,11 @@ def group_by_location(stations: dict[str, dict]) -> dict[str, dict]:
 
     Returns one summary dict per location: connector list plus aggregated
     count/availability, keyed by charging_station_id — or, for a merged
-    group, a synthetic `addr_<hash>` id (flagged `is_synthetic: True`, since
+    group, a synthetic addr_<hash> id (flagged is_synthetic: True, since
     no single ChargingStationId covers the merged group anymore; see
-    async_fetch_stations_by_evse_ids)."""
+    async_fetch_stations_by_evse_ids). In the OCPI era ChargingStationId is
+    "COUNTRY/PARTY/LocationID" — single-object lookups split it back apart."""
+
     groups: dict[str, dict] = {}
     for evse_id, s in stations.items():
         location_id = s.get("charging_station_id") or evse_id
@@ -366,14 +290,9 @@ def group_by_location(stations: dict[str, dict]) -> dict[str, dict]:
         g["opening_times"] = first.get("opening_times") or []
         g["count_total"] = len(connectors)
         g["count_available"] = sum(1 for c in connectors.values() if c.get("status") == "Available")
-        # Published ad-hoc price, when the coordinator annotated one (see
-        # prices.py). Site-level by nature — every connector at a site
-        # carries the same published price.
         g["price"] = next((c.get("price") for c in connectors.values() if c.get("price")), None)
         kwh = [c["price_kwh"] for c in connectors.values() if c.get("price_kwh") is not None]
         g["price_kwh"] = min(kwh) if kwh else None
-        # Structured prices from the optional Chargeprice layer: aggregate
-        # the site's connector prices (usually all identical per site).
         mins = [c["price_min"] for c in connectors.values() if c.get("price_min") is not None]
         maxs = [c["price_max"] for c in connectors.values() if c.get("price_max") is not None]
         g["price_min"] = min(mins) if mins else None
@@ -382,6 +301,19 @@ def group_by_location(stations: dict[str, dict]) -> dict[str, dict]:
         g["price_provider"] = next((c.get("price_provider") for c in connectors.values() if c.get("price_provider")), None)
         g.setdefault("is_synthetic", False)
     return merged
+
+
+def _address_key(street: str | None, postal_code: str | None, city: str | None) -> str | None:
+    if not street or not postal_code or not city:
+        return None
+
+    def norm(value: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    n_street, n_pc, n_city = norm(street), norm(str(postal_code)), norm(city)
+    if not n_street or not n_pc or not n_city:
+        return None
+    return f"{n_street}|{n_pc}|{n_city}"
 
 
 def _parse_hhmm(value) -> int | None:
@@ -394,17 +326,17 @@ def _parse_hhmm(value) -> int | None:
 
 
 def is_open_now(opening_times: list | None, now: datetime | None = None) -> bool | None:
-    """Evaluate the source's structured OpeningTimes schedule.
+    """Evaluate the structured OpeningTimes schedule.
 
-    Format (observed live, e.g. Migros):
+    Format (legacy WFS shape, kept as the internal normal form — see
+    ocpi.opening_times_from_ocpi):
     [{"on": "Saturday", "Period": [{"begin": "07:30", "end": "20:00"}]}, ...]
 
     Stations are all in Switzerland, so the schedule is evaluated in
     Europe/Zurich regardless of the HA instance's timezone. Returns None
     when no schedule data is present (24h sites leave OpeningTimes empty) —
     callers must treat that as "unknown", not "closed". A weekday absent
-    from a non-empty schedule counts as closed on that day.
-    """
+    from a non-empty schedule counts as closed on that day."""
     if not opening_times:
         return None
     try:
@@ -436,10 +368,10 @@ API_WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturda
 
 
 def weekly_opening_periods(opening_times: list | None) -> dict[int, list[str]] | None:
-    """The source's OpeningTimes schedule as weekday index (0 = Monday) ->
-    sorted display periods ('07:30–20:00'). Days the schedule omits are
-    absent (closed all day). Returns None when there is no usable schedule
-    data at all (e.g. 24h sites leave OpeningTimes empty)."""
+    """The schedule as weekday index (0 = Monday) -> sorted display periods
+    ('07:30–20:00'). Days the schedule omits are absent (closed all day).
+    Returns None when there is no usable schedule data at all (e.g. 24h
+    sites leave OpeningTimes empty)."""
     if not opening_times:
         return None
     try:
@@ -530,6 +462,100 @@ def apply_filters(
     return result
 
 
+async def async_fetch_stations(hass: HomeAssistant, lat: float, lon: float, radius_km: float) -> dict[str, dict]:
+    """All charge points within radius_km of (lat, lon), keyed by EvseID.
+    Served from the shared OCPI store (refreshed at most once per poll
+    cycle; see OcpiStore)."""
+    store = _get_store(hass)
+    await store.async_refresh()
+    return store.stations_in_radius(lat, lon, radius_km)
+
+
+async def async_fetch_station_by_id(hass: HomeAssistant, evse_id: str) -> dict | None:
+    """Fetch a single station's current data by its EvseID — the stable,
+    human/QR-code-facing identifier printed on the charger itself. Served
+    from the shared store; the store falls back to a Locations delta when
+    a status record references an unknown location."""
+    store = _get_store(hass)
+    await store.async_refresh()
+    return store.get_station(evse_id)
+
+
+async def async_fetch_stations_by_evse_ids(hass: HomeAssistant, evse_ids: list[str]) -> dict[str, dict]:
+    """Fetch specific connectors by their EvseIDs. Used to refresh a
+    location favorite whose group was formed via the address fallback in
+    group_by_location, where no single ChargingStationId covers the whole
+    site. Returns a dict keyed by evse_id, empty if none of them exist
+    anymore."""
+    store = _get_store(hass)
+    await store.async_refresh()
+    out: dict[str, dict] = {}
+    for evse_id in evse_ids:
+        station = store.get_station(evse_id)
+        if station is None:
+            continue
+        if _keeps_existing(out.get(station["evse_id"]), station):
+            continue
+        out[station["evse_id"]] = dict(station)
+    return out
+
+
+async def async_fetch_station_location(hass: HomeAssistant, charging_station_id: str) -> dict[str, dict]:
+    """Fetch every charge point (EVSE) at one physical site, keyed by
+    evse_id. ChargingStationId is "COUNTRY/PARTY/LocationID" in the OCPI
+    era — resolved via the Locations single-object endpoint. Legacy WFS-era
+    ids (no slashes) are resolved best-effort against the store; anything
+    that can't be matched yields an empty dict."""
+    session = async_get_clientsession(hass)
+    parts = charging_station_id.split("/")
+    if len(parts) == 3 and len(parts[0]) == 2:
+        try:
+            loc = await fetch_single_location(session, parts[0], parts[1], parts[2])
+        except Exception:
+            loc = None
+        if loc:
+            stations = parse_location(loc)
+            return {s["evse_id"]: s for s in stations if s.get("evse_id")}
+        return {}
+    # Legacy WFS-era id: exact EvseID echo or address-merged group pins
+    store = _get_store(hass)
+    await store.async_refresh()
+    direct = store.get_station(charging_station_id)
+    if direct is None:
+        return {}
+    site = await async_resolve_site(hass, direct)
+    if site is None:
+        return {direct["evse_id"]: dict(direct)}
+    return {eid: dict(c) for eid, c in site["connectors"].items()}
+
+
+SITE_RESOLVE_RADIUS_KM = 0.3
+
+
+async def async_resolve_site(hass: HomeAssistant, station: dict) -> dict | None:
+    """Expand one resolved connector to its full physical site.
+
+    A direct EvseID or ChargingStationId lookup can under-count a site:
+    several operators give each pole (Migros: CH*MIG*P*1797 vs *1813) or even
+    each connector (aggregators, where ChargingStationId == EvseID) its own
+    id, so only the operator+address merge in group_by_location sees the
+    whole site. Fetch everything within a small radius around the connector's
+    coordinates, group it, and return the merged group containing the
+    connector — or None if it can't be resolved (caller falls back to the
+    ungrouped result)."""
+    lat, lon = station.get("latitude"), station.get("longitude")
+    evse_id = station.get("evse_id")
+    if lat is None or lon is None or not evse_id:
+        return None
+    store = _get_store(hass)
+    await store.async_refresh()
+    nearby = store.stations_in_radius(lat, lon, SITE_RESOLVE_RADIUS_KM)
+    for group in group_by_location(nearby).values():
+        if evse_id in group["connectors"]:
+            return group
+    return None
+
+
 class IchTankeStromCoordinator(DataUpdateCoordinator[dict]):
     """Fetches charging stations within the configured radius and applies the
     current (live-adjustable) filters from the config entry's options."""
@@ -542,6 +568,7 @@ class IchTankeStromCoordinator(DataUpdateCoordinator[dict]):
             update_interval=timedelta(minutes=UPDATE_INTERVAL_MINUTES),
         )
         self._entry = entry
+        self._store = _get_store(hass)
 
     async def _async_update_data(self) -> dict:
         data = self._entry.data
@@ -553,7 +580,7 @@ class IchTankeStromCoordinator(DataUpdateCoordinator[dict]):
                 data[CONF_RADIUS_KM],
             )
         except Exception as err:
-            raise UpdateFailed(f"ich-tanke-strom.ch unreachable: {err}") from err
+            raise UpdateFailed(f"recharge-my-car.ch OCPI API unreachable: {err}") from err
 
         price_cache = get_price_cache(self.hass)
         await price_cache.async_ensure_fresh(self.hass)
@@ -641,9 +668,10 @@ class FavoriteStationCoordinator(DataUpdateCoordinator[dict]):
         try:
             station = await async_fetch_station_by_id(self.hass, evse_id)
         except Exception as err:
-            raise UpdateFailed(f"ich-tanke-strom.ch unreachable: {err}") from err
+            raise UpdateFailed(f"recharge-my-car.ch OCPI API unreachable: {err}") from err
         if station is None:
-            raise UpdateFailed(f"Station {evse_id} no longer found in ich-tanke-strom.ch data")
+            raise UpdateFailed(f"Station {evse_id} no longer found in recharge-my-car.ch data")
+        station = dict(station)
         price_cache = get_price_cache(self.hass)
         await price_cache.async_ensure_fresh(self.hass)
         station["price"] = price_cache.lookup(station.get("evse_id"), station.get("charging_station_id"))
@@ -674,9 +702,14 @@ class FavoriteLocationCoordinator(DataUpdateCoordinator[dict]):
             else:
                 connectors = await async_fetch_station_location(self.hass, location_id)
         except Exception as err:
-            raise UpdateFailed(f"ich-tanke-strom.ch unreachable: {err}") from err
+            raise UpdateFailed(f"recharge-my-car.ch OCPI API unreachable: {err}") from err
         if not connectors:
-            raise UpdateFailed(f"Location {location_id} no longer has any connectors in ich-tanke-strom.ch data")
+            if "/" not in str(location_id):
+                raise UpdateFailed(
+                    f"Location {location_id} references the retired WFS data era "
+                    "(pre v1.1.0). Delete and re-pin this favorite once."
+                )
+            raise UpdateFailed(f"Location {location_id} no longer has any connectors in recharge-my-car.ch data")
 
         price_cache = get_price_cache(self.hass)
         await price_cache.async_ensure_fresh(self.hass)
@@ -685,4 +718,4 @@ class FavoriteLocationCoordinator(DataUpdateCoordinator[dict]):
         groups = group_by_location(connectors)
         if evse_ids:
             return max(groups.values(), key=lambda g: len(g["connectors"]))
-        return groups[location_id]
+        return groups.get(location_id) or max(groups.values(), key=lambda g: len(g["connectors"]))

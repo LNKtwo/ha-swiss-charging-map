@@ -1,0 +1,317 @@
+"""SFOE OCPI data layer for the Swiss charging-point platform.
+
+The former source — the ich-tanke-strom WFS/GeoServer hosted on an Azure VM
+(ich-tanke-strom.switzerlandnorth.cloudapp.azure.com:8080) — was retired when
+the platform moved to recharge-my-car.ch (SFOE/UVEK). ich-tanke-strom.ch now
+only 301-redirects to the new federal map, so the old WFS queries fail with
+connection errors and every station entity goes unavailable.
+
+This module talks to the official successor API:
+
+    https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi/
+
+Public, no authentication, CORS enabled. Documented at
+https://github.com/SFOE/ichtankestrom_Documentation ("How to query the
+ich-tanke-strom.ch API", applies from December 2026).
+
+Fetch strategy (see OcpiStore in coordinator.py):
+* One full sync over the paginated Locations API (~3240 locations, 4 pages
+  of ~2.9 MB) — includes per-EVSE status, so it seeds everything.
+* Every poll: EVSE Status API delta since the last poll (small payloads).
+* Every few hours: Locations delta (date_from, 24-48 h overlap) to pick up
+  structural changes (new/changed/relocated charge points).
+
+The parsing helpers are deliberately Home-Assistant-free so they can be
+exercised offline.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+from datetime import datetime, timedelta, timezone
+
+from .const import (
+    LOCATIONS_API_URL,
+    PAGE_LIMIT,
+    STATUS_API_URL,
+    STATUS_MAP,
+    STATUS_PAGE_LIMIT,
+)
+
+_LOGGER = __import__("logging").getLogger(__name__)
+
+OCPI_WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+_REQUEST_CONCURRENCY = 4
+_MAX_STATUS_PAGES = 12
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2) ** 2
+    a = max(0.0, min(1.0, a))
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def location_key(loc: dict) -> tuple[str, str, str]:
+    return (
+        (loc.get("country_code") or "").upper(),
+        (loc.get("party_id") or "").upper(),
+        str(loc.get("id") or ""),
+    )
+
+
+def _clean(value) -> str | None:
+    """The feed is CPO-supplied and full of stray tabs/double spaces
+    (observed live: address fields like 'Luegetenstrasse 5\\t')."""
+    if value is None:
+        return None
+    text = " ".join(str(value).split())
+    return text or None
+
+
+def plug_types_for_connectors(connectors: list) -> list[str]:
+    """Map OCPI connector standards to the user-facing plug labels this
+    integration has always used (const.KNOWN_PLUG_TYPES). Unknown standards
+    pass through as raw strings so they stay visible and filterable."""
+    out: set[str] = set()
+    for conn in connectors or []:
+        conn = conn or {}
+        std = str(conn.get("standard") or "").upper()
+        fmt = str(conn.get("format") or "").upper()
+        if std == "IEC_62196_T2_COMBO":
+            out.add("CCS Combo 2 Plug (Cable Attached)")
+        elif std == "IEC_62196_T1_COMBO":
+            out.add("CCS Combo 1 Plug (Cable Attached)")
+        elif std == "IEC_62196_T2":
+            out.add("Type 2 Outlet" if fmt == "SOCKET" else "Type 2 Connector (Cable Attached)")
+        elif std == "IEC_62196_T1":
+            out.add("Type 1 Connector (Cable Attached)")
+        elif std in ("CHA_DEMO", "CHADEMO"):
+            out.add("CHAdeMO")
+        elif std.startswith("TESLA"):
+            out.add("Tesla Connector")
+        elif std in ("TYPE_J", "T13", "TYPE_J_SWISS", "IEC_62196_TYPE_J"):
+            out.add("Type J Swiss Standard")
+        elif std:
+            out.add(str(conn.get("standard")))
+    return sorted(out)
+
+
+def power_kw_for_connectors(connectors: list) -> float:
+    best = 0.0
+    for conn in connectors or []:
+        conn = conn or {}
+        power = conn.get("max_electric_power")
+        if not power:
+            voltage = conn.get("max_voltage") or 0
+            amps = conn.get("max_amperage") or 0
+            power_type = str(conn.get("power_type") or "").upper()
+            phases = 3 if power_type == "AC_3_PHASE" else (2 if power_type == "AC_2_PHASE" else 1)
+            power = float(voltage) * float(amps) * phases
+        try:
+            best = max(best, float(power))
+        except (TypeError, ValueError):
+            continue
+    return round(best / 1000.0, 1)
+
+
+def opening_times_from_ocpi(loc: dict) -> list:
+    """OCPI opening_times -> the legacy schedule shape this integration
+    evaluates (is_open_now/weekly_opening_periods expect
+    [{"on": "Saturday", "Period": [{"begin": "07:30", "end": "20:00"}]}]).
+    24/7 sites return [] — callers key off the separate open_24h flag."""
+    ot = loc.get("opening_times") or {}
+    if not isinstance(ot, dict) or ot.get("twentyfourseven"):
+        return []
+    result: list = []
+    for regular in ot.get("regular_hours") or []:
+        if not isinstance(regular, dict):
+            continue
+        weekday = regular.get("weekday")
+        if not isinstance(weekday, int) or not 1 <= weekday <= 7:
+            continue
+        day = OCPI_WEEKDAYS[weekday - 1]
+        for period in regular.get("period") or []:
+            if not isinstance(period, dict):
+                continue
+            begin = period.get("open") or period.get("begin")
+            end = period.get("close") or period.get("end")
+            if not begin or not end:
+                continue
+            result.append({"on": day, "Period": [{"begin": str(begin)[:5], "end": str(end)[:5]}]})
+    return result
+
+
+def parse_location(loc: dict, lat: float | None = None, lon: float | None = None) -> list[dict]:
+    """One OCPI location -> one station dict per EVSE, matching the exact
+    station contract the rest of the integration consumes (keys verified
+    against _parse_station of the WFS era)."""
+    coords = loc.get("coordinates") or {}
+    try:
+        station_lat = float(coords.get("latitude"))
+        station_lon = float(coords.get("longitude"))
+    except (TypeError, ValueError):
+        return []
+    if not loc.get("publish", True):
+        return []
+
+    name = _clean(loc.get("name"))
+    street = _clean(loc.get("address"))
+    city = _clean(loc.get("city"))
+    postal_code = _clean(loc.get("postal_code"))
+    operator_raw = loc.get("operator")
+    if isinstance(operator_raw, dict):
+        details = operator_raw.get("business_details") or {}
+        operator = _clean(details.get("name")) or _clean(operator_raw.get("name"))
+    else:
+        operator = _clean(operator_raw)
+    open_24h = bool((loc.get("opening_times") or {}).get("twentyfourseven"))
+    opening_times = [] if open_24h else opening_times_from_ocpi(loc)
+    distance_km = (
+        round(haversine_km(lat, lon, station_lat, station_lon), 2) if lat is not None and lon is not None else None
+    )
+    cc = (loc.get("country_code") or "").upper()
+    party = (loc.get("party_id") or "").upper()
+    site_ref = f"{cc}/{party}/{loc.get('id')}"
+
+    stations: list[dict] = []
+    for evse in loc.get("evses") or []:
+        evse = evse or {}
+        connectors = evse.get("connectors") or []
+        evse_id = evse.get("evse_id") or evse.get("uid")
+        if not evse_id:
+            continue
+        stations.append(
+            {
+                "id": evse_id,
+                "evse_id": evse_id,
+                "charging_station_id": site_ref,
+                "latitude": station_lat,
+                "longitude": station_lon,
+                "distance_km": distance_km,
+                "status": STATUS_MAP.get(str(evse.get("status") or "").upper(), "Unknown"),
+                "power_kw": power_kw_for_connectors(connectors),
+                "plugs": plug_types_for_connectors(connectors),
+                "operator": operator,
+                "station_name": name,
+                "street": street,
+                "city": city,
+                "postal_code": postal_code,
+                "last_update": evse.get("last_updated"),
+                "open_24h": open_24h,
+                "opening_times": opening_times,
+                "payment_options": [],
+                "renewable_energy": None,
+                "accessibility": evse.get("capabilities") or [],
+            }
+        )
+    return stations
+
+
+async def _get_json(session, url: str, params: dict | None = None, timeout: int = 60):
+    async with session.get(url, params=params, timeout=timeout) as resp:
+        resp.raise_for_status()
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        data = await resp.json(content_type=None)
+    if not isinstance(data, dict) or "data" not in data:
+        raise ValueError(f"Unexpected OCPI payload from {url}")
+    return data.get("data"), headers
+
+
+async def fetch_all_locations(session) -> list[dict]:
+    """All published locations, pages fetched in parallel after page 1
+    (X-Total-Count is known then; the official docs recommend exactly this
+    'parallel paging' pattern)."""
+    data, headers = await _get_json(session, LOCATIONS_API_URL, {"limit": PAGE_LIMIT})
+    locations: list = list(data or [])
+    try:
+        total = int(headers.get("x-total-count") or len(locations))
+    except ValueError:
+        total = len(locations)
+    if total <= len(locations):
+        return locations
+    offsets = range(len(locations), total, PAGE_LIMIT)
+    chunks = await asyncio.gather(
+        *(_get_json(session, LOCATIONS_API_URL, {"offset": o, "limit": PAGE_LIMIT}) for o in offsets),
+        return_exceptions=True,
+    )
+    for chunk in chunks:
+        if isinstance(chunk, BaseException):
+            raise chunk
+        locations.extend(chunk[0] or [])
+    _LOGGER.debug("OCPI full sync: %s locations (%s announced)", len(locations), total)
+    return locations
+
+
+async def fetch_locations_delta(session, date_from: datetime) -> list[dict]:
+    """Locations changed since date_from (use a 24-48 h overlap per the
+    official docs — CPOs may deliver late with their original last_updated)."""
+    locations: list = []
+    offset = 0
+    for _page in range(_MAX_STATUS_PAGES + 1):
+        data, headers = await _get_json(
+            session,
+            LOCATIONS_API_URL,
+            {"date_from": date_from.strftime("%Y-%m-%dT%H:%M:%SZ"), "offset": offset, "limit": PAGE_LIMIT},
+        )
+        locations.extend(data or [])
+        if not headers.get("link"):
+            break
+        offset += PAGE_LIMIT
+    return locations
+
+
+async def fetch_status_since(session, date_from: datetime) -> list[dict]:
+    """EVSE status records received since date_from:
+    [{country_code, party_id, location_id, evse_uid, status, last_updated}]"""
+    statuses: list = []
+    offset = 0
+    for _page in range(_MAX_STATUS_PAGES):
+        data, headers = await _get_json(
+            session,
+            STATUS_API_URL,
+            {"date_from": date_from.strftime("%Y-%m-%dT%H:%M:%SZ"), "offset": offset, "limit": STATUS_PAGE_LIMIT},
+        )
+        statuses.extend(data or [])
+        if not headers.get("link") or not data:
+            break
+        offset += len(data)
+    return statuses
+
+
+async def fetch_single_location(session, country_code: str, party_id: str, location_id: str) -> dict | None:
+    try:
+        data, _headers = await _get_json(
+            session,
+            f"{LOCATIONS_API_URL}/{country_code}/{party_id}/{location_id}",
+            timeout=30,
+        )
+    except Exception as err:  # noqa: BLE001 - caller handles "not found" vs outage
+        raise
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def status_delta_window(last_status_at: datetime | None) -> datetime:
+    """date_from for the next status poll: anchor minus a small overlap so
+    records received exactly at the boundary are not missed."""
+    anchor = last_status_at or (utc_now() - timedelta(minutes=10))
+    return anchor - timedelta(seconds=120)

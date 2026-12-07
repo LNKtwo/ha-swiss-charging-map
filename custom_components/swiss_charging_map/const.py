@@ -153,3 +153,33 @@ PLUG_TYPE_SHORT_LABELS = {
     "Type 2 Outlet": "Type 2 (Outlet)",
     "Type J Swiss Standard": "Type J",
 }
+
+# --- Data source: SFOE OCPI API (v1.1.0, 2026-12-07) -----------------------
+# The legacy ich-tanke-strom WFS/GeoServer (an Azure VM on port 8080) was
+# retired when the platform moved to recharge-my-car.ch; the main domain
+# only 301-redirects to the federal diemo map now. Successor API docs:
+# https://github.com/SFOE/ichtankestrom_Documentation
+API_BASE_URL = "https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi"
+LOCATIONS_API_URL = API_BASE_URL + "/locations"
+STATUS_API_URL = API_BASE_URL + "/status"
+PAGE_LIMIT = 1000          # Locations API page size (API max: 1000)
+STATUS_PAGE_LIMIT = 5000   # EVSE Status API page size (API max: 5000)
+STATUS_OVERLAP_SECONDS = 120
+LOCATIONS_RESYNC_HOURS = 6
+LOCATIONS_OVERLAP_HOURS = 24
+MIN_STORE_REFRESH_SECONDS = 60
+# OCPI statuses -> the four canonical statuses this integration's pipeline,
+# sensors and localization layer are built around.
+STATUS_MAP = {
+    "AVAILABLE": "Available",
+    "CHARGING": "Occupied",
+    "BLOCKED": "Occupied",
+    "RESERVED": "Occupied",
+    "INOPERATIVE": "OutOfService",
+    "OUTOFORDER": "OutOfService",
+    "OUT_OF_ORDER": "OutOfService",
+    "FAULTED": "OutOfService",
+    "PLANNED": "Unknown",
+    "REMOVED": "Unknown",
+    "UNKNOWN": "Unknown",
+}
