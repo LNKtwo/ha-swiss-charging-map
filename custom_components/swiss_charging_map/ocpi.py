@@ -348,19 +348,30 @@ async def fetch_locations_delta(session, date_from: datetime) -> list[dict]:
 
 async def fetch_status_since(session, date_from: datetime) -> list[dict]:
     """EVSE status records received since date_from:
-    [{country_code, party_id, location_id, evse_uid, status, last_updated}]"""
+    [{country_code, party_id, location_id, evse_uid, status, last_updated}]
+
+    The status endpoint supports date_from + limit only — an offset
+    parameter is rejected with 400 Bad Request (verified live 2026-12-07).
+    Follow-up pages come via the Link header; the loop also stops when a
+    page is empty."""
     statuses: list = []
-    offset = 0
+    url = STATUS_API_URL
+    params: dict | None = {
+        "date_from": date_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit": STATUS_PAGE_LIMIT,
+    }
     for _page in range(_MAX_STATUS_PAGES):
-        data, headers = await _get_json(
-            session,
-            STATUS_API_URL,
-            {"date_from": date_from.strftime("%Y-%m-%dT%H:%M:%SZ"), "offset": offset, "limit": STATUS_PAGE_LIMIT},
-        )
-        statuses.extend(data or [])
-        if not headers.get("link") or not data:
+        data, headers = await _get_json(session, url, params)
+        batch = data or []
+        statuses.extend(batch)
+        link = headers.get("link") or ""
+        if not batch:
             break
-        offset += len(data)
+        if "<" in link and ">" in link:
+            url = link.split("<")[1].split(">")[0]
+            params = None
+        else:
+            break
     return statuses
 
 

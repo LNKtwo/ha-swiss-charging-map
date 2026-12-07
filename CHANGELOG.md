@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.2 (2026-12-07)
+
+- **Fix:** the EVSE Status delta call failed with 400 Bad Request — the
+  status endpoint rejects an `offset` parameter (it supports `date_from`
+  and `limit` only; follow-up pages come via the Link header). The failure
+  hit the first delta poll five minutes after a restart and made every
+  radius marker and sensor flip to unavailable. Verified live: delta
+  returns ~960 records per window.
+
 ## 1.1.1 (2026-12-07)
 
 - **Fix:** the "cheapest price" sensor stayed unknown after the 1.1.0
