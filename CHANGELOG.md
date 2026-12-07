@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.0 (2026-12-07)
+
+- **Fix:** ich-tanke-strom.ch retired its WFS/GeoServer when the platform
+  moved to recharge-my-car.ch — the main domain now 301-redirects to the
+  federal diemo map and the old Azure GeoServer host is gone. Radius maps
+  went empty because every station fetch failed ("unreachable"). The
+  integration now uses the official successor REST API
+  (https://api.emobility-prod.prometheon.bfe.admin.ch/ocpi/, public, no
+  auth; documented in SFOE/ichtankestrom_Documentation).
+- **New fetch architecture:** one shared full-Switzerland dataset in
+  hass.data — full Locations sync on first refresh (~3240 locations /
+  ~12k charge points across 4 pages), then a small EVSE-status delta per
+  poll and a Locations delta (date_from with 24 h overlap) every 6 hours.
+  The radius coordinator and all favorite coordinators consume the same
+  store.
+- **Data mapping:** OCPI statuses map onto the four pipeline statuses
+  (AVAILABLE -> Available, CHARGING/BLOCKED/RESERVED -> Occupied,
+  INOPERATIVE/OUTOFORDER -> OutOfService, else Unknown); OCPI connector
+  standards map to the established plug labels (Type 2 Outlet,
+  CCS Combo 2 Plug (Cable Attached), CHAdeMO, ...); power is the strongest
+  connector max_electric_power (fallback U*I*phases); ChargingStationId is
+  now "COUNTRY/PARTY/LocationID".
+- **Migration notes:** station entity ids are keyed by EvseID now (the old
+  opaque WFS feature ids are gone, so geo_location entities are recreated
+  once). Site favorites pinned before v1.1.0 reference legacy WFS ids —
+  they resolve best-effort; re-pin once if one reports missing. Station
+  favorites (EvseID) keep working unchanged.
+- Price layers (BFE ad-hoc + optional Chargeprice), filters, grouping and
+  opening-times logic are unchanged.
+
 ## 1.0.3 (2026-10-28)
 
 - **Fix:** charge points published twice by different data feeds (same
