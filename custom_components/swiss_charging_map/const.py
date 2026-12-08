@@ -170,6 +170,7 @@ FEDERAL_GEOJSON_URL = (
     "https://data.geo.admin.ch/ch.bfe.ladestellen-elektromobilitaet/data/"
     "ch.bfe.ladestellen-elektromobilitaet_de.json"
 )
+FEDERAL_ID_PREFIX = "federal:"
 PAGE_LIMIT = 1000          # Locations API page size (API max: 1000)
 STATUS_PAGE_LIMIT = 5000   # EVSE Status API page size (API max: 5000)
 STATUS_OVERLAP_SECONDS = 120
