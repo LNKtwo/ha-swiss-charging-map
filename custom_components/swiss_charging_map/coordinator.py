@@ -41,6 +41,7 @@ from .const import (
     CONF_STATION_LOCATION_ID,
     CONF_STATUS,
     DEFAULT_MIN_POWER_KW,
+    FEDERAL_ID_PREFIX,
     STATUS_MAP,
     DOMAIN,
     FETCH_TIMEOUT_SECONDS,
@@ -130,7 +131,15 @@ class OcpiStore:
         if station is not None:
             return dict(station)
         # Federal supplement fallback (favorite pins from the migration era)
-        lid = self.federal_by_evse.get(evse_id)
+        # Search results and favorite pins carry a "federal:" namespace
+        # prefix that never exists in self.stations or federal_by_evse —
+        # strip it so both raw EvseIDs and prefixed site ids resolve.
+        raw = evse_id
+        if raw.startswith(FEDERAL_ID_PREFIX):
+            raw = raw[len(FEDERAL_ID_PREFIX):]
+        lid = self.federal_by_evse.get(raw)
+        if lid is None and raw in self.federal_features_by_lid:
+            lid = raw
         feature = self.federal_features_by_lid.get(lid) if lid else None
         if not feature:
             return None
@@ -140,7 +149,7 @@ class OcpiStore:
         plugs = site["plugs"]
         return {
             "id": evse_id,
-            "evse_id": evse_id,
+            "evse_id": raw,
             "charging_station_id": lid,
             "latitude": site["latitude"],
             "longitude": site["longitude"],
@@ -634,6 +643,64 @@ async def async_fetch_station_location(hass: HomeAssistant, charging_station_id:
     ids (no slashes) are resolved best-effort against the store; anything
     that can't be matched yields an empty dict."""
     session = async_get_clientsession(hass)
+    if charging_station_id.startswith(FEDERAL_ID_PREFIX):
+        # Federal GeoJSON site: one feature covers the whole site — its
+        # popup carries one connector table per charge point and enumerates
+        # the site's EvseIDs in the same order. Rebuild per-connector
+        # station dicts from that pair; grouped under the pinned id so
+        # group_by_location() hands the caller's group back.
+        store = _get_store(hass)
+        await store.async_refresh()
+        lid = charging_station_id[len(FEDERAL_ID_PREFIX):]
+        feature = store.federal_features_by_lid.get(lid)
+        if feature is None:
+            return {}
+        site = parse_federal_feature(feature)
+        if site is None:
+            return {}
+        evse_ids = federal_evse_ids(feature)
+        connectors: dict[str, dict] = {}
+        if len(evse_ids) == len(site["connectors"]):
+            rows = list(zip(evse_ids, site["connectors"]))
+        else:
+            # counts disagree (the site changed between syncs) — degrade to
+            # one aggregate connector so the favorite still tracks the site
+            rows = [(
+                lid,
+                {
+                    "status": site["status"],
+                    "plug": (site["plugs"] or [None])[0],
+                    "power_kw": site["power_kw"],
+                },
+            )]
+        for evse_id, conn in rows:
+            connectors[evse_id] = {
+                "id": evse_id,
+                "evse_id": evse_id,
+                "charging_station_id": charging_station_id,
+                "latitude": site["latitude"],
+                "longitude": site["longitude"],
+                "distance_km": None,
+                "status": conn["status"],
+                "power_kw": conn["power_kw"],
+                "plugs": [conn["plug"]] if conn["plug"] else [],
+                "operator": None,
+                "station_name": None,
+                "street": None,
+                "city": None,
+                "postal_code": None,
+                "last_update": None,
+                "open_24h": None,
+                "opening_times": [],
+                "payment_options": [],
+                "renewable_energy": None,
+                "accessibility": [],
+                "price": None,
+                "price_kwh": None,
+                "price_currency": None,
+                "price_provider": None,
+            }
+        return connectors
     parts = charging_station_id.split("/")
     if len(parts) == 3 and len(parts[0]) == 2:
         try:
@@ -831,6 +898,10 @@ class FavoriteLocationCoordinator(DataUpdateCoordinator[dict]):
         except Exception as err:
             raise UpdateFailed(f"recharge-my-car.ch OCPI API unreachable: {err}") from err
         if not connectors:
+            if str(location_id).startswith(FEDERAL_ID_PREFIX):
+                raise UpdateFailed(
+                    f"Location {location_id} no longer exists in the federal GeoJSON supplement"
+                )
             if "/" not in str(location_id):
                 raise UpdateFailed(
                     f"Location {location_id} references the retired WFS data era "

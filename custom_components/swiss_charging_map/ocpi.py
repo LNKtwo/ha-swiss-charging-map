@@ -108,7 +108,7 @@ def parse_federal_feature(feature: dict) -> dict | None:
     geometry = feature.get("geometry") or {}
     coords = geometry.get("coordinates") or [None, None]
     description = props.get("description") or ""
-    evse_ids = _FEDERAL_STATION_IDS_RE.findall(description)
+    evse_ids = federal_evse_ids(feature)
     location_id = props.get("location_id") or (evse_ids[0] if evse_ids else None)
     if not location_id or not coords or len(coords) < 2 or coords[0] is None:
         return None
@@ -141,7 +141,16 @@ def parse_federal_feature(feature: dict) -> dict | None:
 
 def federal_evse_ids(feature: dict) -> list[str]:
     props = feature.get("properties") or {}
-    return _FEDERAL_STATION_IDS_RE.findall(props.get("description") or "")
+    # The popup's feedback link enumerates the site's EvseIDs as one
+    # comma-joined string — split it, or every consumer only ever sees a
+    # single bogus "id1,id2,..." token.
+    out: list[str] = []
+    for chunk in _FEDERAL_STATION_IDS_RE.findall(props.get("description") or ""):
+        for part in chunk.split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
